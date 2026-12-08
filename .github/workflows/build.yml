@@ -1,0 +1,335 @@
+name: Build ExeDroid APK
+
+# Runs by itself every time you push/upload something to this repo.
+# Result: a Release called "build-N" with ExeDroid.apk (also under Actions > run > Artifacts).
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install NDK and CMake
+        run: |
+          sdkmanager --install "platforms;android-35" "build-tools;34.0.0" "build-tools;35.0.0" "ndk;24.0.8215888" "cmake;3.22.1"
+
+      - name: Get Winlator source (open source, LGPL-2.1)
+        run: |
+          mkdir src && cd src
+          git init -q
+          git remote add origin https://github.com/brunodev85/winlator-app
+          git fetch --depth 1 origin a030f552f452158a2db64fdb32b490fa19c0b48d
+          git checkout -q FETCH_HEAD
+          chmod +x gradlew
+
+      - name: Add the ExeDroid "Add Game" screen
+        id: patch
+        continue-on-error: true
+        working-directory: src
+        run: |
+          sed -i 's|<string name="app_name">Winlator</string>|<string name="app_name">ExeDroid</string>|' app/src/main/res/values*/strings.xml
+          cat > app/src/main/java/com/winlator/ImportGameActivity.java <<'JAVA_EOF'
+          package com.winlator;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.OpenableColumns;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          import com.winlator.container.Container;
+          import com.winlator.container.ContainerManager;
+
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipInputStream;
+
+          /** ExeDroid addition: copies a game (.exe or .zip) into a container's C:\Games folder and creates a Shortcuts-tab entry. */
+          public class ImportGameActivity extends Activity {
+              private static final int PICK = 77;
+              // Winlator .desktop files store DOS paths with 4 backslashes per separator (see StringUtils.unescapeDOSPath)
+              private static final String SEP = "\\\\\\\\";
+              private TextView status;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  float d = getResources().getDisplayMetrics().density;
+                  int pad = (int) (16 * d);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(pad, pad * 2, pad, pad);
+
+                  TextView title = new TextView(this);
+                  title.setText("Add game to ExeDroid");
+                  title.setTextSize(24);
+                  root.addView(title);
+
+                  status = new TextView(this);
+                  status.setText("Choose a .exe file, or a .zip that contains the game.");
+                  status.setPadding(0, pad, 0, pad);
+                  root.addView(status);
+
+                  Button pick = new Button(this);
+                  pick.setText("Choose .exe or .zip");
+                  pick.setOnClickListener(v -> {
+                      Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                      i.setType("*/*");
+                      startActivityForResult(i, PICK);
+                  });
+                  root.addView(pick);
+
+                  setContentView(root);
+
+                  Intent in = getIntent();
+                  if (in != null && Intent.ACTION_SEND.equals(in.getAction())) {
+                      Uri u = in.getParcelableExtra(Intent.EXTRA_STREAM);
+                      if (u != null) startImport(u);
+                  }
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == PICK && resultCode == RESULT_OK && data != null && data.getData() != null) {
+                      startImport(data.getData());
+                  }
+              }
+
+              private void setStatus(final String s) {
+                  runOnUiThread(() -> status.setText(s));
+              }
+
+              private void startImport(final Uri uri) {
+                  setStatus("Importing... please wait.");
+                  new Thread(() -> {
+                      try {
+                          importGame(uri);
+                      } catch (Exception e) {
+                          setStatus("Failed: " + e.getMessage());
+                      }
+                  }).start();
+              }
+
+              private String displayName(Uri uri) {
+                  String name = null;
+                  Cursor c = getContentResolver().query(uri, null, null, null, null);
+                  if (c != null) {
+                      try {
+                          int i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                          if (c.moveToFirst() && i >= 0) name = c.getString(i);
+                      } finally {
+                          c.close();
+                      }
+                  }
+                  return name != null ? name : "game.exe";
+              }
+
+              private void importGame(Uri uri) throws Exception {
+                  ContainerManager manager = new ContainerManager(this);
+                  ArrayList<Container> containers = manager.getContainers();
+                  if (containers.isEmpty()) {
+                      throw new IOException("No container found. Open ExeDroid once, finish the first-time setup and create a container, then try again.");
+                  }
+                  final Container container = containers.get(0);
+
+                  String safe = displayName(uri).replaceAll("[^A-Za-z0-9._-]", "_");
+                  int dot = safe.lastIndexOf('.');
+                  String base = dot > 0 ? safe.substring(0, dot) : safe;
+                  final File cDrive = new File(container.getRootDir(), ".wine/drive_c");
+                  final File gameDir = new File(cDrive, "Games/" + base);
+                  gameDir.mkdirs();
+
+                  InputStream in = getContentResolver().openInputStream(uri);
+                  if (in == null) throw new IOException("Could not open the file.");
+                  try {
+                      if (safe.toLowerCase(Locale.ROOT).endsWith(".zip")) unzip(in, gameDir);
+                      else copy(in, new File(gameDir, safe));
+                  } finally {
+                      in.close();
+                  }
+
+                  final List<File> exes = new ArrayList<>();
+                  findExes(gameDir, exes);
+                  if (exes.isEmpty()) throw new IOException("No .exe found in what you added.");
+
+                  if (exes.size() == 1) {
+                      finishImport(container, cDrive, base, exes.get(0));
+                  } else {
+                      final String baseName = base;
+                      runOnUiThread(() -> {
+                          String[] items = new String[exes.size()];
+                          for (int i = 0; i < items.length; i++) {
+                              items[i] = exes.get(i).getAbsolutePath().substring(gameDir.getAbsolutePath().length() + 1);
+                          }
+                          new AlertDialog.Builder(ImportGameActivity.this)
+                              .setTitle("Which file starts the game?")
+                              .setItems(items, (dlg, which) -> new Thread(() -> {
+                                  try {
+                                      finishImport(container, cDrive, baseName, exes.get(which));
+                                  } catch (Exception e) {
+                                      setStatus("Failed: " + e.getMessage());
+                                  }
+                              }).start())
+                              .setCancelable(false)
+                              .show();
+                      });
+                  }
+              }
+
+              private void finishImport(Container container, File cDrive, String name, File exe) throws IOException {
+                  String rel = exe.getAbsolutePath().substring(cDrive.getAbsolutePath().length() + 1);
+                  String winPath = "C:" + SEP + rel.replace("/", SEP);
+                  String relDir = rel.contains("/") ? rel.substring(0, rel.lastIndexOf('/')) : "";
+
+                  String content = "[Desktop Entry]\n"
+                      + "Name=" + name + "\n"
+                      + "Exec=env WINEPREFIX=\"/home/xuser/.wine\" wine " + winPath + "\n"
+                      + "Type=Application\n"
+                      + "StartupNotify=true\n"
+                      + "Path=/home/xuser/.wine/dosdevices/c:/" + relDir + "\n";
+
+                  File desktop = new File(container.getUserDir(), "Desktop");
+                  desktop.mkdirs();
+                  OutputStream out = new FileOutputStream(new File(desktop, name + ".desktop"));
+                  try {
+                      out.write(content.getBytes(StandardCharsets.UTF_8));
+                  } finally {
+                      out.close();
+                  }
+                  setStatus("Added \"" + name + "\". Open ExeDroid and look in the Shortcuts tab to play it. "
+                      + "Files are in C:\\Games\\" + name + ".");
+              }
+
+              private void copy(InputStream in, File dst) throws IOException {
+                  dst.getParentFile().mkdirs();
+                  OutputStream out = new FileOutputStream(dst);
+                  try {
+                      byte[] buf = new byte[65536];
+                      int n;
+                      while ((n = in.read(buf)) >= 0) out.write(buf, 0, n);
+                  } finally {
+                      out.close();
+                  }
+              }
+
+              private void unzip(InputStream in, File destDir) throws IOException {
+                  String base = destDir.getCanonicalPath() + File.separator;
+                  ZipInputStream zip = new ZipInputStream(in);
+                  ZipEntry e;
+                  while ((e = zip.getNextEntry()) != null) {
+                      File out = new File(destDir, e.getName());
+                      if (!out.getCanonicalPath().startsWith(base)) throw new IOException("Unsafe path in zip: " + e.getName());
+                      if (e.isDirectory()) {
+                          out.mkdirs();
+                      } else {
+                          copy(zip, out);
+                      }
+                      zip.closeEntry();
+                  }
+              }
+
+              private void findExes(File dir, List<File> out) {
+                  File[] files = dir.listFiles();
+                  if (files == null) return;
+                  for (File f : files) {
+                      if (f.isDirectory()) {
+                          findExes(f, out);
+                      } else {
+                          String n = f.getName().toLowerCase(Locale.ROOT);
+                          if (n.endsWith(".exe") && !n.contains("unins") && !n.contains("redist")
+                              && !n.contains("vcredist") && !n.contains("crashhandler") && !n.contains("dxsetup")) {
+                              out.add(f);
+                          }
+                      }
+                  }
+              }
+          }
+          JAVA_EOF
+          python3 - <<'PY'
+          import re
+          p = "app/src/main/AndroidManifest.xml"
+          s = open(p, encoding="utf-8").read()
+          act = """
+                  <activity android:name="com.winlator.ImportGameActivity"
+                      android:label="Add Game"
+                      android:exported="true"
+                      android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND"/>
+                          <category android:name="android.intent.category.DEFAULT"/>
+                          <data android:mimeType="application/zip"/>
+                      </intent-filter>
+                  </activity>
+          """
+          assert s.count("</application>") == 1
+          s = s.replace("</application>", act + "    </application>", 1)
+          open(p, "w", encoding="utf-8").write(s)
+          print("manifest patched")
+          PY
+
+      - name: Build APK (with Add Game screen)
+        id: build_patched
+        if: ${{ steps.patch.outcome == 'success' }}
+        continue-on-error: true
+        working-directory: src
+        run: ./gradlew assembleDebug --no-daemon -Dorg.gradle.jvmargs=-Xmx3g
+
+      - name: Build APK (plain fallback if the above failed)
+        if: ${{ steps.patch.outcome != 'success' || steps.build_patched.outcome != 'success' }}
+        working-directory: src
+        run: |
+          git checkout -- . && git clean -fdq
+          ./gradlew assembleDebug --no-daemon -Dorg.gradle.jvmargs=-Xmx3g
+
+      - name: Collect APK
+        run: |
+          mkdir out
+          cp "$(find src/app/build/outputs/apk -name '*.apk' | head -n 1)" out/ExeDroid.apk
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ExeDroid-apk
+          path: out/ExeDroid.apk
+
+      - name: Publish Release (easy download on your phone)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATCHED: ${{ steps.build_patched.outcome }}
+        run: |
+          NOTE="Install ExeDroid.apk (allow installs from this source). Includes the Add Game screen: $PATCHED"
+          gh release create "build-${{ github.run_number }}" out/ExeDroid.apk --repo "${{ github.repository }}" --title "ExeDroid build ${{ github.run_number }}" --notes "$NOTE"
