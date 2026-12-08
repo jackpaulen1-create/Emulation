@@ -1,9 +1,6 @@
 name: Build ExeDroid APK
 
 # Runs by itself every time you push/upload something to this repo.
-# Result: a Release calledname: Build ExeDroid APK
-
-# Runs by itself every time you push/upload something to this repo.
 # Result: a Release called "build-N" with ExeDroid.apk (also under Actions > run > Artifacts).
 on:
   push:
@@ -25,6 +22,8 @@ jobs:
           java-version: "17"
 
       - uses: android-actions/setup-android@v3
+        with:
+          packages: ''
 
       - name: Install NDK and CMake
         run: |
@@ -230,112 +229,6 @@ jobs:
                       out.close();
                   }
                   setStatus("Added \"" + name + "\". Open ExeDroid and look in the Shortcuts tab to play it. "
-                      + "Files are in C:\\Games\\" + name + ".");
-              }
-
-              private void copy(InputStream in, File dst) throws IOException {
-                  dst.getParentFile().mkdirs();
-                  OutputStream out = new FileOutputStream(dst);
-                  try {
-                      byte[] buf = new byte[65536];
-                      int n;
-                      while ((n = in.read(buf)) >= 0) out.write(buf, 0, n);
-                  } finally {
-                      out.close();
-                  }
-              }
-
-              private void unzip(InputStream in, File destDir) throws IOException {
-                  String base = destDir.getCanonicalPath() + File.separator;
-                  ZipInputStream zip = new ZipInputStream(in);
-                  ZipEntry e;
-                  while ((e = zip.getNextEntry()) != null) {
-                      File out = new File(destDir, e.getName());
-                      if (!out.getCanonicalPath().startsWith(base)) throw new IOException("Unsafe path in zip: " + e.getName());
-                      if (e.isDirectory()) {
-                          out.mkdirs();
-                      } else {
-                          copy(zip, out);
-                      }
-                      zip.closeEntry();
-                  }
-              }
-
-              private void findExes(File dir, List<File> out) {
-                  File[] files = dir.listFiles();
-                  if (files == null) return;
-                  for (File f : files) {
-                      if (f.isDirectory()) {
-                          findExes(f, out);
-                      } else {
-                          String n = f.getName().toLowerCase(Locale.ROOT);
-                          if (n.endsWith(".exe") && !n.contains("unins") && !n.contains("redist")
-                              && !n.contains("vcredist") && !n.contains("crashhandler") && !n.contains("dxsetup")) {
-                              out.add(f);
-                          }
-                      }
-                  }
-              }
-          }
-          JAVA_EOF
-          python3 - <<'PY'
-          import re
-          p = "app/src/main/AndroidManifest.xml"
-          s = open(p, encoding="utf-8").read()
-          act = """
-                  <activity android:name="com.winlator.ImportGameActivity"
-                      android:label="Add Game"
-                      android:exported="true"
-                      android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN"/>
-                          <category android:name="android.intent.category.LAUNCHER"/>
-                      </intent-filter>
-                      <intent-filter>
-                          <action android:name="android.intent.action.SEND"/>
-                          <category android:name="android.intent.category.DEFAULT"/>
-                          <data android:mimeType="application/zip"/>
-                      </intent-filter>
-                  </activity>
-          """
-          assert s.count("</application>") == 1
-          s = s.replace("</application>", act + "    </application>", 1)
-          open(p, "w", encoding="utf-8").write(s)
-          print("manifest patched")
-          PY
-
-      - name: Build APK (with Add Game screen)
-        id: build_patched
-        if: ${{ steps.patch.outcome == 'success' }}
-        continue-on-error: true
-        working-directory: src
-        run: ./gradlew assembleDebug --no-daemon -Dorg.gradle.jvmargs=-Xmx3g
-
-      - name: Build APK (plain fallback if the above failed)
-        if: ${{ steps.patch.outcome != 'success' || steps.build_patched.outcome != 'success' }}
-        working-directory: src
-        run: |
-          git checkout -- . && git clean -fdq
-          ./gradlew assembleDebug --no-daemon -Dorg.gradle.jvmargs=-Xmx3g
-
-      - name: Collect APK
-        run: |
-          mkdir out
-          cp "$(find src/app/build/outputs/apk -name '*.apk' | head -n 1)" out/ExeDroid.apk
-          ls -la out
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ExeDroid-apk
-          path: out/ExeDroid.apk
-
-      - name: Publish Release (easy download on your phone)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PATCHED: ${{ steps.build_patched.outcome }}
-        run: |
-          NOTE="Install ExeDroid.apk (allow installs from this source). Includes the Add Game screen: $PATCHED"
-          gh release create "build-${{ github.run_number }}" out/ExeDroid.apk --repo "${{ github.repository }}" --title "ExeDroid build ${{ github.run_number }}" --notes "$NOTE" in the Shortcuts tab to play it. "
                       + "Files are in C:\\Games\\" + name + ".");
               }
 
